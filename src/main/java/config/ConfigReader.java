@@ -46,14 +46,18 @@ public class ConfigReader {
 		log.info("[ConfigReader] Target environment: {}", env);
 
 		// Step 3 — build path to environment-specific file using env value
-		String envFilePath = FrameworkConstants.ENV_FILE_PATH + env + ".properties";
+		String envFilePath = System.getenv("ENV_CONFIG_FILE");
+
+		if (envFilePath == null || envFilePath.isBlank()) {
+		    envFilePath = FrameworkConstants.ENV_FILE_PATH + env + ".properties";
+		}
 
 		// Step 4 — load environment file and overlay on top of base config
 		try (FileInputStream envConfig = new FileInputStream(envFilePath)) {
 
 			// Environment file values override matching keys from config.properties
 			properties.load(envConfig);
-			log.info("[ConfigReader] Environment file loaded: {}", envFilePath);
+			log.info("[ConfigReader] Environment-specific configuration loaded for: {}", env);
 
 		} catch (IOException e) {
 			// Stop execution if environment file is missing or unreadable
