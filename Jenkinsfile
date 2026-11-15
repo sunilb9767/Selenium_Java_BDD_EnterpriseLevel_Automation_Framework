@@ -20,8 +20,11 @@ pipeline {
                description: 'Used for single-browser runs only')
         choice(name: 'EXECUTION_MODE', choices: ['remote', 'local'],
                description: 'Remote uses Selenium Grid; local uses a browser on the agent')
-        choice(name: 'TAGS', choices: ['@smoke', '@regression'],
-               description: 'Cucumber scenarios to execute')
+        string(
+    name: 'TAGS',
+    defaultValue: '@smoke',
+    description: 'Enter any Cucumber tag expression'
+)
         booleanParam(name: 'HEADLESS', defaultValue: true,
                      description: 'Run browser without a visible window')
     }
