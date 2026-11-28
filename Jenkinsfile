@@ -135,10 +135,16 @@ Write-Output 'Selenium Grid is ready.'
                     if (!(sourceBuild ==~ /^[1-9][0-9]*$/)) {
                         error('Enter a positive numeric FAILED_BUILD_NUMBER, e.g. 20.')
                     }
-                    // Prevent trying to copy artifacts from this build or an uncreated future build.
-                    if (sourceBuild.toBigInteger() >= env.BUILD_NUMBER.toBigInteger()) {
-                        error('FAILED_BUILD_NUMBER must be earlier than the current Jenkins build.')
-                    }
+                    // Check source-build ordering in PowerShell to avoid Jenkins Groovy sandbox restrictions.
+                    powershell '''
+# Stop manual rerun if the selected build is not older than the current build.
+$ErrorActionPreference = 'Stop'
+$sourceBuildNumber = [long]::Parse($env:FAILED_BUILD_NUMBER.Trim())
+$currentBuildNumber = [long]::Parse($env:BUILD_NUMBER)
+if ($sourceBuildNumber -ge $currentBuildNumber) {
+    throw 'FAILED_BUILD_NUMBER must be earlier than the current Jenkins build.'
+}
+'''
                     // Copy the exact archived rerun list from the selected build of this Jenkins job.
                     // Requires the Jenkins Copy Artifact plugin and an archived initial rerun.txt.
                     copyArtifacts(
