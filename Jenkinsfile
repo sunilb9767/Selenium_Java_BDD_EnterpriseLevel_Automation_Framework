@@ -18,6 +18,18 @@ pipeline {
 
     // Display these inputs on Jenkins > Build with Parameters for each manual run.
     parameters {
+        // Choose a fresh Cucumber run or a manual rerun of failures from an earlier build.
+        choice(name: 'EXECUTION_ACTION', choices: ['run-new-tests', 'manual-rerun'],
+               description: 'Start new tests or rerun failed scenarios archived by an earlier build')
+
+        // Enable a single automatic retry only when a new single-browser run fails.
+        booleanParam(name: 'AUTO_RERUN_FAILED', defaultValue: true,
+                     description: 'Automatically rerun failures once (new single-browser runs only)')
+
+        // Identify the earlier build whose archived rerun.txt supplies the manual retry list.
+        string(name: 'FAILED_BUILD_NUMBER', defaultValue: '',
+               description: 'Required for manual-rerun; must identify an earlier single-browser build')
+
         // Choose whether to execute one browser or all three browsers through Selenium Grid.
         choice(name: 'RUN_TYPE', choices: ['single-browser', 'cross-browser'],
                description: 'Single browser or Chrome + Firefox + Edge')
@@ -107,62 +119,311 @@ Write-Output 'Selenium Grid is ready.'
             }
         }
 
-        // Execute either the parallel cross-browser suite or the selected single-browser suite.
-        stage('Run Selenium Tests') {
+        // Restore the failed-scenario list from an earlier build when manually retrying failures.
+        stage('Retrieve Failed Scenarios For Manual Rerun') {
+            when {
+                expression { params.EXECUTION_ACTION == 'manual-rerun' }
+            }
             steps {
-                // Temporarily expose the secured QA properties file as ENV_CONFIG_FILE for this stage.
+                script {
+                    // Manual mode reruns a single-browser failure list; cross-browser attribution is separate work.
+                    if (params.RUN_TYPE != 'single-browser') {
+                        error('Manual rerun currently supports RUN_TYPE=single-browser only.')
+                    }
+                    // Only allow a positive integer, not an arbitrary build selector or file path.
+                    String sourceBuild = params.FAILED_BUILD_NUMBER.trim()
+                    if (!(sourceBuild ==~ /^[1-9][0-9]*$/)) {
+                        error('Enter a positive numeric FAILED_BUILD_NUMBER, e.g. 20.')
+                    }
+                    // Prevent trying to copy artifacts from this build or an uncreated future build.
+                    if (sourceBuild.toBigInteger() >= env.BUILD_NUMBER.toBigInteger()) {
+                        error('FAILED_BUILD_NUMBER must be earlier than the current Jenkins build.')
+                    }
+                    // Copy the exact archived rerun list from the selected build of this Jenkins job.
+                    // Requires the Jenkins Copy Artifact plugin and an archived initial rerun.txt.
+                    copyArtifacts(
+                        projectName: env.JOB_NAME,
+                        selector: specific(sourceBuild),
+                        filter: 'target/ci-results/initial/rerun.txt',
+                        target: '.',
+                        optional: false,
+                        fingerprintArtifacts: true
+                    )
+                    // Restore the list to the location consumed by RerunRunner.java.
+                    powershell '''
+# Fail when the selected build did not archive a valid failed-scenario list.
+$ErrorActionPreference = 'Stop'
+$source = 'target/ci-results/initial/rerun.txt'
+if (-not (Test-Path $source) -or -not (Get-Content $source -Raw).Trim()) {
+    throw 'The source build has no archived failed scenarios; choose a newer failed build.'
+}
+# Put Cucumber's source list at the standard path without altering its contents.
+Copy-Item $source 'target/rerun.txt' -Force
+'''
+                    echo "Loaded failed scenarios from Jenkins build #${sourceBuild}."
+                }
+            }
+        }
+
+        // Execute the selected suite and capture the Maven exit code instead of stopping on test failures.
+        stage('Run Selenium Tests') {
+            when {
+                expression { params.EXECUTION_ACTION == 'run-new-tests' }
+            }
+            steps {
+                // Give ConfigReader access to the QA credentials file during test execution only.
                 withCredentials([file(credentialsId: 'qa-automation-properties',
                                       variable: 'ENV_CONFIG_FILE')]) {
-                    // Run Groovy control-flow logic to select which Maven test suite to execute.
                     script {
-                        // Use all three Selenium Grid browsers when cross-browser mode is selected.
+                        // Keep this code available to later stages to decide whether to retry.
+                        int testExitCode
                         if (params.RUN_TYPE == 'cross-browser') {
-                            // Cross-browser testing depends on Selenium Grid, so do not allow local mode.
+                            // Cross-browser execution requires a running Selenium Grid.
                             if (params.EXECUTION_MODE != 'remote') {
-                                error('Cross-browser runs require EXECUTION_MODE=remote.') // Stop on an invalid combination.
+                                error('Cross-browser runs require EXECUTION_MODE=remote.')
                             }
-                            // Start TestNG's cross-browser suite and pass Jenkins options to Maven/Cucumber.
-                            bat '''@echo off
-REM Suppress echoing the command; Maven will still display its test output.
-REM Select the cross-browser TestNG XML, three runners, and three parallel browser test threads.
-REM Use the chosen Cucumber tag filter through the TAGS environment variable.
+                            // Run all configured browsers and pass the selected Cucumber tag expression.
+                            testExitCode = bat(returnStatus: true, script: '''@echo off
+REM Run the three-browser TestNG suite; return the exit code to Jenkins even if tests fail.
 mvn -B clean test "-DtestngSuiteFile=testng-crossbrowser.xml" "-DexecutionMode=remote" "-DgridUrl=%GRID_URL%" "-Dheadless=%HEADLESS%" "-Dcucumber.filter.tags=%TAGS%" "-DdataProviderThreadCount=1" "-Dparallel=tests" "-DthreadCount=3" "-Drunner.count=3" "-Denv=qa"
+''')
+                        } else {
+                            // Run only the selected browser with the selected Cucumber tag expression.
+                            testExitCode = bat(returnStatus: true, script: '''@echo off
+REM Run the single-browser TestNG suite; return its exit code without aborting report collection.
+mvn -B clean test "-DtestngSuiteFile=testng.xml" "-Dbrowser=%BROWSER%" "-DexecutionMode=%EXECUTION_MODE%" "-DgridUrl=%GRID_URL%" "-Dheadless=%HEADLESS%" "-Dcucumber.filter.tags=%TAGS%" "-DdataProviderThreadCount=1" "-Denv=qa"
+''')
+                        }
+                        // Persist the exit code so retry and result-evaluation stages can read it.
+                        env.MAIN_RUN_EXIT_CODE = testExitCode.toString()
+                        echo "Initial Maven test exit code: ${env.MAIN_RUN_EXIT_CODE}"
+                    }
+                }
+            }
+        }
+
+        // Preserve the original reports before rerun Maven overwrites standard output locations.
+        stage('Preserve Initial Test Reports') {
+            when {
+                // Do not attempt copies when tests never ran (e.g. Selenium Grid unavailable).
+                expression { params.EXECUTION_ACTION == 'run-new-tests' && env.MAIN_RUN_EXIT_CODE != null }
+            }
+            steps {
+                powershell '''
+# Abort report preservation if a PowerShell file operation fails.
+$ErrorActionPreference = 'Stop'
+# Put original outputs in a separate folder so rerun results cannot overwrite them.
+$destination = 'target/ci-results/initial'
+New-Item -ItemType Directory -Path $destination -Force | Out-Null
+# Copy Surefire XML results for the initial Jenkins JUnit report.
+if (Test-Path 'target/surefire-reports') {
+    Copy-Item 'target/surefire-reports' "$destination/surefire-reports" -Recurse -Force
+}
+# Copy the full Extent tree to keep PDF, HTML, and screenshot relative paths together.
+if (Test-Path 'target/extent-reports') {
+    Copy-Item 'target/extent-reports' "$destination/extent-reports" -Recurse -Force
+}
+# Preserve the original Cucumber reports for diagnostics.
+if (Test-Path 'target/cucumber-reports') {
+    Copy-Item 'target/cucumber-reports' "$destination/cucumber-reports" -Recurse -Force
+}
+# Preserve the file listing failed scenarios as evidence for the rerun.
+if (Test-Path 'target/rerun.txt') {
+    Copy-Item 'target/rerun.txt' "$destination/rerun.txt" -Force
+}
+'''
+            }
+        }
+
+        // Automatically retry failed Cucumber examples once when enabled for single-browser runs.
+        stage('Rerun Failed Scenarios') {
+            when {
+                // Do not mix Chrome, Firefox, and Edge failures in the same rerun file.
+                expression { params.EXECUTION_ACTION == 'run-new-tests' && params.AUTO_RERUN_FAILED && params.RUN_TYPE == 'single-browser' && env.MAIN_RUN_EXIT_CODE != null && env.MAIN_RUN_EXIT_CODE != '0' }
+            }
+            steps {
+                // Use the same secured configuration file as the initial test run.
+                withCredentials([file(credentialsId: 'qa-automation-properties',
+                                      variable: 'ENV_CONFIG_FILE')]) {
+                    script {
+                        // Detect whether Cucumber created a non-empty rerun file.
+                        String failures = fileExists('target/rerun.txt') ? readFile('target/rerun.txt').trim() : ''
+                        if (failures) {
+                            echo 'Cucumber rerun file is present; rerunning failed scenarios one time.'
+                            // Clear only live output folders AFTER the initial outputs have been copied.
+                            powershell '''
+# Prevent rerun XML and Extent output from mixing with the initial test reports.
+$ErrorActionPreference = 'Stop'
+foreach ($path in @('target/surefire-reports', 'target/extent-reports')) {
+    if (Test-Path $path) { Remove-Item $path -Recurse -Force }
+}
+'''
+                            // Do not use 'clean': target/rerun.txt is needed by RerunRunner.
+                            int retryExitCode = bat(returnStatus: true, script: '''@echo off
+REM RerunRunner reads target/rerun.txt and executes only failed examples on the chosen browser.
+mvn -B test -Prerun "-DtestngSuiteFile=testng-rerun.xml" "-Dbrowser=%BROWSER%" "-DexecutionMode=%EXECUTION_MODE%" "-DgridUrl=%GRID_URL%" "-Dheadless=%HEADLESS%" "-DdataProviderThreadCount=1" "-Denv=qa"
+''')
+                            // Persist the retry outcome to classify recovered versus persistent failures.
+                            env.RERUN_EXIT_CODE = retryExitCode.toString()
+                            echo "Rerun Maven exit code: ${env.RERUN_EXIT_CODE}"
+                            // Copy the retry reports into their own artifact location.
+                            powershell '''
+# Preserve retry results separately from the initial run.
+$ErrorActionPreference = 'Stop'
+$destination = 'target/ci-results/rerun'
+New-Item -ItemType Directory -Path $destination -Force | Out-Null
+# Copy the retry's new Surefire XML files for Jenkins JUnit reporting.
+if (Test-Path 'target/surefire-reports') {
+    Copy-Item 'target/surefire-reports' "$destination/surefire-reports" -Recurse -Force
+}
+# Copy retry HTML/PDF/screenshots as a complete Extent report tree.
+if (Test-Path 'target/extent-reports') {
+    Copy-Item 'target/extent-reports' "$destination/extent-reports" -Recurse -Force
+}
+# Copy the rerun-specific Cucumber JSON and HTML files if generated.
+if (Test-Path 'target/cucumber-reports/rerun.json') {
+    Copy-Item 'target/cucumber-reports/rerun.json' "$destination/rerun.json" -Force
+}
+if (Test-Path 'target/cucumber-reports/rerun.html') {
+    Copy-Item 'target/cucumber-reports/rerun.html' "$destination/rerun.html" -Force
+}
 '''
                         } else {
-                            // Run only the browser selected in BROWSER using the single-browser TestNG suite.
-                            bat '''@echo off
-REM Suppress echoing the command; Maven will still display its test output.
-REM Use the selected browser, local/remote mode, and chosen Cucumber tag filter.
-mvn -B clean test "-DtestngSuiteFile=testng.xml" "-Dbrowser=%BROWSER%" "-DexecutionMode=%EXECUTION_MODE%" "-DgridUrl=%GRID_URL%" "-Dheadless=%HEADLESS%" "-Dcucumber.filter.tags=%TAGS%" "-DdataProviderThreadCount=1" "-Denv=qa"
-'''
+                            // A failed Maven command without a rerun list cannot be safely retried.
+                            env.RERUN_EXIT_CODE = 'NOT_RUN'
+                            echo 'No failed-scenario entries in target/rerun.txt; retry skipped.'
                         }
+                    }
+                }
+            }
+        }
+
+        // Execute only failures loaded from the earlier build; never rerun its passing scenarios.
+        stage('Manually Rerun Failed Scenarios') {
+            when {
+                expression { params.EXECUTION_ACTION == 'manual-rerun' }
+            }
+            steps {
+                withCredentials([file(credentialsId: 'qa-automation-properties',
+                                      variable: 'ENV_CONFIG_FILE')]) {
+                    script {
+                        // Ensure Cucumber has a nonempty list before invoking the rerun profile.
+                        String failures = fileExists('target/rerun.txt') ? readFile('target/rerun.txt').trim() : ''
+                        if (!failures) {
+                            error('No failed scenarios were retrieved for manual rerun.')
+                        }
+                        // Keep rerun.txt intact: Maven clean would delete the file before Cucumber reads it.
+                        int exitCode = bat(returnStatus: true, script: '''@echo off
+REM Run only the entries in target/rerun.txt using the selected browser.
+mvn -B test -Prerun "-DtestngSuiteFile=testng-rerun.xml" "-Dbrowser=%BROWSER%" "-DexecutionMode=%EXECUTION_MODE%" "-DgridUrl=%GRID_URL%" "-Dheadless=%HEADLESS%" "-DdataProviderThreadCount=1" "-Denv=qa"
+''')
+                        // Save manual rerun results in a separate artifact folder for this new build.
+                        env.MANUAL_RERUN_EXIT_CODE = exitCode.toString()
+                        echo "Manual rerun Maven exit code: ${env.MANUAL_RERUN_EXIT_CODE}"
+                        powershell '''
+# Copy manual retry evidence into its own report directory.
+$ErrorActionPreference = 'Stop'
+$destination = 'target/ci-results/manual'
+New-Item -ItemType Directory -Path $destination -Force | Out-Null
+Copy-Item 'target/rerun.txt' "$destination/source-rerun.txt" -Force
+if (Test-Path 'target/surefire-reports') {
+    Copy-Item 'target/surefire-reports' "$destination/surefire-reports" -Recurse -Force
+}
+if (Test-Path 'target/extent-reports') {
+    Copy-Item 'target/extent-reports' "$destination/extent-reports" -Recurse -Force
+}
+if (Test-Path 'target/cucumber-reports') {
+    Copy-Item 'target/cucumber-reports' "$destination/cucumber-reports" -Recurse -Force
+}
+'''
+                    }
+                }
+            }
+        }
+
+        // Make the Jenkins result communicate whether initial failures recovered or persisted.
+        stage('Evaluate Test Outcome') {
+            when {
+                // A prior checkout / tool / Grid error already fails Jenkins automatically.
+                expression { params.EXECUTION_ACTION == 'run-new-tests' && env.MAIN_RUN_EXIT_CODE != null }
+            }
+            steps {
+                script {
+                    if (env.MAIN_RUN_EXIT_CODE == '0') {
+                        // All tests passed on their first attempt.
+                        echo 'Initial test run passed; no rerun was necessary.'
+                    } else if (env.RERUN_EXIT_CODE == '0') {
+                        // Show a recovered failure as unstable, not a clean pass.
+                        currentBuild.result = 'UNSTABLE'
+                        echo 'Initial tests failed but retry passed: marking build UNSTABLE.'
+                    } else {
+                        // Keep persistent failures (including intentional ones) visible as build failures.
+                        currentBuild.result = 'FAILURE'
+                        echo 'Test failure persisted, rerun was skipped, or retry could not run: marking build FAILURE.'
+                    }
+                }
+            }
+        }
+
+        // Mark a manual rerun build based on the newly executed failures only.
+        stage('Evaluate Manual Rerun Outcome') {
+            when {
+                expression { params.EXECUTION_ACTION == 'manual-rerun' }
+            }
+            steps {
+                script {
+                    if (env.MANUAL_RERUN_EXIT_CODE == '0') {
+                        echo 'All manually retried scenarios passed in this build.'
+                    } else {
+                        currentBuild.result = 'FAILURE'
+                        echo 'One or more manually retried scenarios still failed.'
                     }
                 }
             }
         }
     }
 
-    // Perform report publishing after the pipeline finishes, whether the build passes or fails.
+    // Publish the original, automatic-retry, and manual-retry results separately.
     post {
-        always { // Run these reporting actions after every build outcome.
-            // Publish TestNG/Surefire XML results to the Jenkins Tests page.
-            junit allowEmptyResults: true,          // Do not fail report publishing when no XML exists, e.g. on early failure.
-                  testResults: '**/target/surefire-reports/*.xml' // Find generated Surefire XML reports in the workspace.
+        always {
+            // Record separately saved JUnit XML results from each execution mode.
+            junit allowEmptyResults: true,
+                  testResults: 'target/ci-results/initial/surefire-reports/*.xml,target/ci-results/rerun/surefire-reports/*.xml,target/ci-results/manual/surefire-reports/*.xml'
 
-            // Publish the Extent Spark HTML report as a link on the Jenkins build page.
+            // Display the initial Extent Spark HTML report, including its failure screenshots.
             publishHTML(target: [
-                allowMissing: true,                  // Do not fail the build if the HTML report was not generated.
-                alwaysLinkToLastBuild: true,         // Make the latest published report accessible from the job.
-                keepAll: true,                       // Preserve the HTML report for each Jenkins build.
-                reportDir: 'target/extent-reports/SparkReport', // Folder containing the generated HTML report.
-                reportFiles: 'Spark.html',           // HTML file to display when the report link is opened.
-                reportName: 'Extent Spark Report'    // Label shown for the report in the Jenkins interface.
+                allowMissing: true,
+                alwaysLinkToLastBuild: true,
+                keepAll: true,
+                reportDir: 'target/ci-results/initial/extent-reports',
+                reportFiles: 'SparkReport/Spark.html',
+                reportName: 'Extent Spark Report - Initial'
             ])
 
-            // Save PDF, Cucumber JSON, and execution logs as downloadable build artifacts.
+            // Display the rerun HTML report separately when a retry was executed.
+            publishHTML(target: [
+                allowMissing: true,
+                alwaysLinkToLastBuild: true,
+                keepAll: true,
+                reportDir: 'target/ci-results/rerun/extent-reports',
+                reportFiles: 'SparkReport/Spark.html',
+                reportName: 'Extent Spark Report - Rerun'
+            ])
+
+            // Show the HTML report generated by a manually initiated failed-scenario rerun.
+            publishHTML(target: [
+                allowMissing: true,
+                alwaysLinkToLastBuild: true,
+                keepAll: true,
+                reportDir: 'target/ci-results/manual/extent-reports',
+                reportFiles: 'SparkReport/Spark.html',
+                reportName: 'Extent Spark Report - Manual Rerun'
+            ])
+
+            // Archive all generated evidence, including the initial failed-scenario list.
             archiveArtifacts(
-                artifacts: 'target/extent-reports/PdfReport/*.pdf,target/cucumber-reports/*.json,logs/*.log', // Files to archive.
-                allowEmptyArchive: true              // Do not fail archiving when no matching artifacts were produced.
+                artifacts: 'target/ci-results/**,logs/*.log',
+                allowEmptyArchive: true
             )
         }
     }
