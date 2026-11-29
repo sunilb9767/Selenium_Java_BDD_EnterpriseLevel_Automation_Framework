@@ -396,6 +396,33 @@ if (Test-Path 'target/cucumber-reports') {
             junit allowEmptyResults: true,
                   testResults: 'target/ci-results/initial/surefire-reports/*.xml,target/ci-results/rerun/surefire-reports/*.xml,target/ci-results/manual/surefire-reports/*.xml'
 
+            // Generate and publish a browser-wise summary for cross-browser initial runs.
+            // Read the preserved TestNG XML; do not rerun or alter any test cases.
+            script {
+                if (params.EXECUTION_ACTION == 'run-new-tests' &&
+                    params.RUN_TYPE == 'cross-browser' &&
+                    fileExists('target/ci-results/initial/surefire-reports/testng-results.xml')) {
+                    int summaryExitCode = bat(
+                        returnStatus: true,
+                        script: 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File "scripts\\Generate-BrowserSummary.ps1" -InputXml "target\\ci-results\\initial\\surefire-reports\\testng-results.xml" -OutputHtml "target\\ci-results\\initial\\browser-summary\\index.html"'
+                    )
+                    if (summaryExitCode == 0 && fileExists('target/ci-results/initial/browser-summary/index.html')) {
+                        publishHTML(target: [
+                            allowMissing: false,
+                            alwaysLinkToLastBuild: true,
+                            keepAll: true,
+                            reportDir: 'target/ci-results/initial/browser-summary',
+                            reportFiles: 'index.html',
+                            reportName: 'Cross-Browser Test Summary'
+                        ])
+                    } else {
+                        echo "Browser summary generation failed (exit code ${summaryExitCode}); existing test reports are unaffected."
+                    }
+                } else {
+                    echo 'Cross-browser summary not applicable to this build; skipping.'
+                }
+            }
+
             // Publish a report only if its HTML entry file exists in this build's workspace.
             script {
                 // Show the initial report only for a new test execution.
