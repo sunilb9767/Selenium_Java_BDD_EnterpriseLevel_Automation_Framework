@@ -108,12 +108,30 @@
 			<scope>compile</scope>
 		</dependency>
 
+
+		<!-- SLF4J 2.x logging provider using Log4j 2 -->
+		<dependency>
+			<groupId>org.apache.logging.log4j</groupId>
+			<artifactId>log4j-slf4j2-impl</artifactId>
+			<version>${log4j.version}</version>
+			<scope>runtime</scope>
+		</dependency>
+
+
 		<!-- Extent reports -->
 		<dependency>
 			<groupId>com.aventstack</groupId>
 			<artifactId>extentreports</artifactId>
 			<version>${extentreports.version}</version>
 			<scope>compile</scope>
+
+			<!-- Exclude unused, outdated transitive Lombok dependency -->
+			<exclusions>
+				<exclusion>
+					<groupId>org.projectlombok</groupId>
+					<artifactId>lombok</artifactId>
+				</exclusion>
+			</exclusions>
 		</dependency>
 
 		<!-- Apache Commons IO -->
@@ -136,6 +154,14 @@
 			<groupId>tech.grasshopper</groupId>
 			<artifactId>extentreports-cucumber7-adapter</artifactId>
 			<version>${extent.cucumber.adapter.version}</version>
+
+			<!-- Exclude transitive Lombok from Extent Excel Report -->
+			<exclusions>
+				<exclusion>
+					<groupId>org.projectlombok</groupId>
+					<artifactId>lombok</artifactId>
+				</exclusion>
+			</exclusions>
 		</dependency>
 
 		<!-- extent-pdf-report -->
@@ -144,6 +170,14 @@
 			<artifactId>extent-pdf-report</artifactId>
 			<version>${extent.pdf.version}</version>
 			<scope>compile</scope>
+
+			<!-- Exclude outdated transitive Lombok -->
+			<exclusions>
+				<exclusion>
+					<groupId>org.projectlombok</groupId>
+					<artifactId>lombok</artifactId>
+				</exclusion>
+			</exclusions>
 		</dependency>
 
 		<!-- Picocontainer -->
