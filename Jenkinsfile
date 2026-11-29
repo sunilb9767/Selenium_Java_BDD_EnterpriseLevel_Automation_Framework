@@ -473,6 +473,50 @@ if (Test-Path 'target/cucumber-reports') {
                 artifacts: 'target/ci-results/**,logs/*.log',
                 allowEmptyArchive: true
             )
+// Send one email after each Jenkins execution.
+script {
+    def result = currentBuild.currentResult
+    def previousResult = currentBuild.previousBuild?.result
+
+    // Distinguish a recovered build from a normal successful build.
+    def notificationStatus =
+        (result == 'SUCCESS' && previousResult == 'FAILURE')
+            ? 'RECOVERED'
+            : result
+
+    def browsers = (params.RUN_TYPE == 'cross-browser')
+        ? 'Chrome, Firefox, Edge'
+        : params.BROWSER
+
+    emailext(
+        to: '$DEFAULT_RECIPIENTS',
+        mimeType: 'text/plain',
+        subject: "[${notificationStatus}] ${env.JOB_NAME} #${env.BUILD_NUMBER}",
+        body: """
+JENKINS AUTOMATION EXECUTION REPORT
+
+Build Status: ${notificationStatus}
+Job: ${env.JOB_NAME}
+Build Number: ${env.BUILD_NUMBER}
+
+Execution Action: ${params.EXECUTION_ACTION}
+Run Type: ${params.RUN_TYPE}
+Browsers: ${browsers}
+Execution Mode: ${params.EXECUTION_MODE}
+Cucumber Tags: ${params.TAGS}
+Headless: ${params.HEADLESS}
+Auto Rerun Enabled: ${params.AUTO_RERUN_FAILED}
+
+Build URL:
+${env.BUILD_URL}
+
+For detailed test results, screenshots, browser-wise
+statistics, and Extent reports, open the Jenkins build page.
+
+This notification was generated automatically by Jenkins.
+"""
+    )
+}
         }
     }
 }
